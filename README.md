@@ -37,7 +37,7 @@ pip install .
 - Python `>=3.8`
 - Runtime Python dependency:
   - `pysam`
-- External tools used by pipeline stages should be available in `PATH` (for example: `cutadapt`, `tsoclip`, `seqkit`, `samtools`, `minimap2`, and stage-related helper tools).
+- External tools used by pipeline stages should be available in `PATH`: `cutadapt`, `tsoclip`, `seqkit`, `samtools`, and `minimap2`.
 
 ## Quick start
 
@@ -64,6 +64,16 @@ Key files:
 - `<sample>.bam`
 - `<sample>.bam.bai`
 - `<sample>.qc.tsv`
+
+The final BAM retains barcode metadata directly in each query name:
+
+```text
+read_id|||CB:Z:<corrected_barcode>|||UR:Z:<raw_umi>|||DB:Z:<sample_cell>
+```
+
+IsoPrep aligns this FASTQ+ name with `minimap2` and writes BAM directly through
+`samtools sort`. PISA `sam2bam` is intentionally not used because it removes
+the `|||` suffix while converting the values to BAM optional tags.
 
 ## Command-line interface
 

@@ -14,7 +14,6 @@ class ToolPaths:
     seqkit: str = "seqkit"
     minimap2: str = "minimap2"
     samtools: str = "samtools"
-    pisa: str = "PISA"
     python: str = "python"
 
 

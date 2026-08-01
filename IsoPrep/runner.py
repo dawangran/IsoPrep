@@ -146,7 +146,7 @@ def process_one_fastq(
     df: Defaults, threads: int, final_dir: Path, fullength: bool
 ) -> Path:
     """
-    Process one FASTQ to a tagged BAM under tmp/, and symlink it into final_dir.
+    Process one FASTQ to a QNAME-tagged BAM under tmp/, and symlink it into final_dir.
     Return the symlinked BAM path for downstream sample-level merge.
     """
     fq = fq.resolve()
@@ -166,12 +166,12 @@ def process_one_fastq(
     logger.info(f"[{sample}/{fq.name}] 4) add_cb_umi_db (accelerated)")
     merged_fq = stages.add_cb_umi(r1_flt, r2, tmpdir, sample, valid_list, model, tools)
 
-    logger.info(f"[{sample}/{fq.name}] 5) minimap2 + PISA")
-    bam_tag = stages.align_and_tag(merged_fq, ref_fasta, tmpdir, tools, threads)
+    logger.info(f"[{sample}/{fq.name}] 5) minimap2 + samtools (preserve tagged QNAME)")
+    aligned_bam = stages.align_reads(merged_fq, ref_fasta, tmpdir, tools, threads)
 
     # link per-FASTQ BAM into final_dir
-    target = final_dir / f"{sample}.{fq_basename}.tag.bam"
-    symlink_force(bam_tag, target)
+    target = final_dir / f"{sample}.{fq_basename}.qname.bam"
+    symlink_force(aligned_bam, target)
     run_cmd(f"{tools.samtools} index -@ {max(1, threads//2)} {target}")
     return target
 
@@ -319,13 +319,18 @@ def main():
             process_one_fastq(*t)
 
     
-    # 2) UMI correction is intentionally skipped: merge per-FASTQ tag BAMs, then sort/index.
+    # 2) UMI correction is intentionally skipped: merge QNAME-tagged BAMs, then sort/index.
     # Collect per-FASTQ BAMs from final_dir
-    tag_bams = sorted([p for p in final_dir.glob(f"{args.sample}.*.tag.bam") if p.is_file()])
-    if not tag_bams:
-        raise SystemExit("No per-FASTQ tag BAMs found under final_dir")
+    aligned_bams = sorted(
+        p for p in final_dir.glob(f"{args.sample}.*.qname.bam") if p.is_file()
+    )
+    if not aligned_bams:
+        raise SystemExit("No per-FASTQ QNAME-tagged BAMs found under final_dir")
     merged_bam = final_dir / f"{args.sample}.merged.bam"
-    run_cmd(f"{tools.samtools} merge -@ {args.threads} -l 1 -o {merged_bam} " + " ".join(map(str, tag_bams)))
+    run_cmd(
+        f"{tools.samtools} merge -@ {args.threads} -l 1 -o {merged_bam} "
+        + " ".join(map(str, aligned_bams))
+    )
     final_dedup_sorted = final_dir / f"{args.sample}.bam"
     run_cmd(f"{tools.samtools} sort -@ {args.threads} -o {final_dedup_sorted} {merged_bam}")
     run_cmd(f"{tools.samtools} index -@ {max(1, args.threads//2)} {final_dedup_sorted}")

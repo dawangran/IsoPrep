@@ -99,17 +99,13 @@ def add_cb_umi(r1_fq: Path, r2_fq: Path, outdir: Path, sample: str, valid_list: 
     run_cmd(cmd)
     return merged
 
-def align_and_tag(fq_merged: Path, ref_fasta: Path, outdir: Path, tools: ToolPaths, threads: int) -> Path:
-    """Align merged reads and convert to a tagged BAM."""
+def align_reads(fq_merged: Path, ref_fasta: Path, outdir: Path, tools: ToolPaths, threads: int) -> Path:
+    """Align merged reads while preserving FASTQ+ tags in the BAM QNAME."""
     bam_dir = outdir / "02.align"
     safe_mkdir(bam_dir)
-    sam = bam_dir / "aln.cDNA.sorted.sam"
     bam = bam_dir / "aln.cDNA.sorted.bam"
-    bam_tag = bam_dir / "aln.cDNA.sorted.tag.bam"
     run_cmd(
         f'{tools.minimap2} -t {threads} -ax splice -k14 --secondary=no -C5 -p 0.9 -G 200k --MD -Y --cs=long '
         f'{ref_fasta} {fq_merged} | {tools.samtools} sort -@{max(1, threads//2)} -O BAM -o {bam}'
     )
-    run_cmd(f'{tools.samtools} view -h {bam} > {sam}')
-    run_cmd(f'{tools.pisa} sam2bam {sam} -o {bam_tag}')
-    return bam_tag
+    return bam
