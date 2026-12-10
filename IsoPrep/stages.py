@@ -9,6 +9,8 @@ artifact path for the next stage.
 from pathlib import Path
 from typing import Literal
 import shlex
+import subprocess
+import sys
 
 from .logging import setup_logger
 from .config import ToolPaths, AdapterModel, Defaults
@@ -98,6 +100,36 @@ def add_cb_umi(r1_fq: Path, r2_fq: Path, outdir: Path, sample: str, valid_list: 
     )
     run_cmd(cmd)
     return merged
+
+def layout_table_name(tail_rows_only: bool) -> str:
+    return "split.tail.tsv" if tail_rows_only else "split.tsv"
+
+
+def scan_layout(retained: Path, outdir: Path, whitelist: Path, valid_list: Path,
+                sample: str, threads: int, strict_umi: bool, tail_mode: str = "one-break",
+                tail_rows_only: bool = False, support_db=None, support_source=None,
+                resolve_supported_ties: bool = False) -> Path:
+    """Extract tags and the cDNA insert from the same oriented read."""
+    folder = outdir / "01.barcode"
+    merged = folder / "model.retain.mask.drc.merge.valid.fq.gz"
+    cmd = [sys.executable, str(_bin_script("scan_layout.py")), "--fastq", str(retained),
+           "--whitelist", str(whitelist), "--out-tsv", str(folder / layout_table_name(tail_rows_only)),
+           "--out-cdna", str(merged), "--threads", str(threads), "--sample", sample,
+           "--tail-mode", tail_mode]
+    if valid_list:
+        cmd.extend(["--valid-list", str(valid_list)])
+    if strict_umi:
+        cmd.append("--strict-umi")
+    if tail_rows_only:
+        cmd.append("--tail-rows-only")
+    if support_db is not None:
+        cmd.extend(["--supported-correction", "--support-db", str(support_db), "--support-source", support_source])
+    if resolve_supported_ties:
+        cmd.append("--resolve-supported-ties")
+    logger.info("Running barcode and insert segmentation: %s", shlex.join(cmd))
+    subprocess.run(cmd, check=True)
+    return merged
+
 
 def align_reads(fq_merged: Path, ref_fasta: Path, outdir: Path, tools: ToolPaths, threads: int) -> Path:
     """Align merged reads while preserving FASTQ+ tags in the BAM QNAME."""
