@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "isoprep"
-version = "0.2.0rc3+perf.4"
+version = "0.2.0rc3+perf.6"
 description = "Long-read single-cell preprocessing toolkit"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -14,8 +14,12 @@ dependencies = [
   "pysam",
 ]
 
+[project.optional-dependencies]
+fast = ["isal>=1.8.0"]
+
 [project.scripts]
 isoprep = "IsoPrep.runner:main"
+isoprep-index = "IsoPrep.reference_index:main"
 
 [tool.setuptools]
 include-package-data = true

@@ -156,6 +156,7 @@ class EvidenceTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(sys, 'argv', argv))
                 stack.enter_context(mock.patch.object(runner.stages, 'cutadapt_stage', side_effect=use_oriented_input))
                 stack.enter_context(mock.patch.object(runner.stages, 'align_reads', return_value=self.root/'unused.bam'))
+                stack.enter_context(mock.patch.object(runner, 'count_bam_reads', return_value=0))
                 stack.enter_context(mock.patch.object(runner, 'run_cmd'))
                 stack.enter_context(mock.patch('IsoPrep.bin.layout_evidence.write_tail_audit',
                                                side_effect=check_tail_input))

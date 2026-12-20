@@ -5,6 +5,7 @@ between the flanking tags intact, including a one-base insertion or deletion.
 """
 from __future__ import annotations
 
+import re
 from array import array
 from dataclasses import dataclass
 from functools import lru_cache
@@ -19,12 +20,13 @@ BASES = "ACGT"
 SEGMENT_LENGTHS = (10, 9, 11)
 MIN_POLY_T = "T" * 10
 TAIL_MODES = ("one-break", "exact10")
+_NON_T = re.compile("[^Tt]")
+_BASE_SET = frozenset(BASES)
 
 
 def _end_of_ts(sequence, end):
-    while end < len(sequence) and sequence[end] in "Tt":
-        end += 1
-    return end
+    hit = _NON_T.search(sequence, end)
+    return hit.start() if hit else len(sequence)
 
 
 def _poly_t_end(sequence, umi_start):
@@ -249,10 +251,11 @@ class BarcodeLayout:
                 winners.append((cb1, cb2, start1, end1, start2, end2, umi, edits))
         if not winners:
             return LayoutCall("INVALID_PAIR" if unsupported_pair else "NO_MATCH", rule)
-        pair = winners[0][:2]
-        if any(w[:2] != pair for w in winners[1:]):
-            tied = sorted({(w[0] + w[1], w[6]) for w in winners})
-            return LayoutCall("AMBIGUOUS_CB", rule, tied_candidates=tuple(tied))
+        if len(winners) > 1:
+            pair = winners[0][:2]
+            if any(w[:2] != pair for w in winners[1:]):
+                tied = sorted({(w[0] + w[1], w[6]) for w in winners})
+                return LayoutCall("AMBIGUOUS_CB", rule, tied_candidates=tuple(tied))
         cb1, cb2, start1, end1, start2, end2, umi, edits = winners[0]
         call = LayoutCall("OK", rule, cb1, cb2, start1, start2, end1, end2,
                           seq[start1:end1].upper(), seq[start2:end2].upper(), anchor_edits=edits)
@@ -260,19 +263,20 @@ class BarcodeLayout:
         call.cb2_status = _segment_status(call.cb2_raw, cb2)
         # A unique whitelist pair does not imply unique physical barcode spans.
         # Leave positions/observations absent if equally good layouts disagree.
-        for idx, label in ((2, "cb1"), (4, "cb2")):
-            if any(w[idx:idx+2] != winners[0][idx:idx+2] for w in winners[1:]):
-                for suffix in ("_start", "_end", "_raw"):
-                    setattr(call, label + suffix, None)
-                setattr(call, label + "_status", "AMBIGUOUS_SPAN")
-        ends = {w[6] for w in winners}
-        # A tied UMI start is not sufficient evidence to repair its physical
-        # boundary, even if both plausible starts sit next to a T run.
-        if len(ends) != 1:
-            call.status = call.umi_status = "AMBIGUOUS_UMI"
-            return call
+        if len(winners) > 1:
+            for idx, label in ((2, "cb1"), (4, "cb2")):
+                if any(w[idx:idx+2] != winners[0][idx:idx+2] for w in winners[1:]):
+                    for suffix in ("_start", "_end", "_raw"):
+                        setattr(call, label + suffix, None)
+                    setattr(call, label + "_status", "AMBIGUOUS_SPAN")
+            ends = {w[6] for w in winners}
+            # A tied UMI start is not sufficient evidence to repair its physical
+            # boundary, even if both plausible starts sit next to a T run.
+            if len(ends) != 1:
+                call.status = call.umi_status = "AMBIGUOUS_UMI"
+                return call
         observed = seq[umi:umi+10].upper()
-        if len(observed) != 10 or any(b not in BASES for b in observed):
+        if len(observed) != 10 or not _BASE_SET.issuperset(observed):
             call.status = call.umi_status = "INVALID_UMI"
             return call
         call.tail_class, tail_end, call.alternate_insert_start = _tail_bounds(seq, umi, self.tail_mode)

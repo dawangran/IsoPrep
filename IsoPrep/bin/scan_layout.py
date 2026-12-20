@@ -13,6 +13,13 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
+# ISA-L is optional. It supplies standard gzip members readable by minimap2.
+try:
+    from isal import igzip as fast_gzip
+except ImportError:
+    fast_gzip = gzip
+
+
 if __package__:
     from .barcode_layout import BarcodeLayout, TAIL_MODES
 else:  # The pipeline can invoke the bundled script directly.
@@ -161,7 +168,7 @@ def _worker_batch(records, tail_rows_only, gzip_encoding):
         # compression off the input reader and reduces the size of IPC results.
         if os.linesep != "\n":
             fastq = fastq.replace("\n", os.linesep)
-        fastq = gzip.compress(fastq.encode(gzip_encoding), compresslevel=1, mtime=0) if fastq else b""
+        fastq = fast_gzip.compress(fastq.encode(gzip_encoding), compresslevel=1, mtime=0) if fastq else b""
     return details, fastq, counts
 
 
@@ -234,13 +241,13 @@ def run(args):
                 counts["RULE_SUB2_MULTI_SUPPORTED"] = 0
             if args.threads == 1:
                 stack.callback(_close_support)
-        open_input = gzip.open if args.fastq.suffix == ".gz" else open
+        open_input = fast_gzip.open if args.fastq.suffix == ".gz" else open
         gzip_encoding = None
         if targets[1].suffix == ".gz" and args.threads > 1:
             gzip_encoding = locale.getpreferredencoding(False)
             cdna = temp[1].open("wb")
         elif targets[1].suffix == ".gz":
-            cdna = gzip.open(temp[1], "wt", compresslevel=1)
+            cdna = fast_gzip.open(temp[1], "wt", compresslevel=1)
         else:
             cdna = temp[1].open("w")
         with cdna, temp[0].open("w") as tab, open_input(args.fastq, "rt") as source:

@@ -1,0 +1,192 @@
+{
+  "image": "dawang02/isoflora:0.1.2",
+  "cpu_count": 8,
+  "measurement": "Two runs per comparison in opposite order, ratios from mean elapsed times. One reference build and one historical perf.5 FASTQ measurement. Shared host.",
+  "barcode_stage": {
+    "input": "E13_1E shard 40 after orientation, all reads",
+    "time_unit": "seconds",
+    "perf5": [
+      {
+        "version": "0.2.0rc3+perf.5",
+        "seeds": 39.57,
+        "scan": 53.87,
+        "qc": 0.268,
+        "elapsed": 93.709,
+        "hashes_match": true,
+        "counts": {
+          "CB_ASSIGNED": 1137857,
+          "FASTQ_OUTPUT": 1025562,
+          "INPUT": 1990678,
+          "RULE_SUB2_MULTI_SUPPORTED": 3296
+        }
+      },
+      {
+        "version": "0.2.0rc3+perf.5",
+        "seeds": 38.786,
+        "scan": 53.377,
+        "qc": 0.268,
+        "elapsed": 92.432,
+        "hashes_match": true,
+        "counts": {
+          "CB_ASSIGNED": 1137857,
+          "FASTQ_OUTPUT": 1025562,
+          "INPUT": 1990678,
+          "RULE_SUB2_MULTI_SUPPORTED": 3296
+        }
+      }
+    ],
+    "perf6": [
+      {
+        "version": "0.2.0rc3+perf.6",
+        "seeds": 13.798,
+        "scan": 34.373,
+        "qc": 0.273,
+        "elapsed": 48.444,
+        "hashes_match": true,
+        "counts": {
+          "CB_ASSIGNED": 1137857,
+          "FASTQ_OUTPUT": 1025562,
+          "INPUT": 1990678,
+          "RULE_SUB2_MULTI_SUPPORTED": 3296
+        }
+      },
+      {
+        "version": "0.2.0rc3+perf.6",
+        "seeds": 13.978,
+        "scan": 34.326,
+        "qc": 0.27,
+        "elapsed": 48.573,
+        "hashes_match": true,
+        "counts": {
+          "CB_ASSIGNED": 1137857,
+          "FASTQ_OUTPUT": 1025562,
+          "INPUT": 1990678,
+          "RULE_SUB2_MULTI_SUPPORTED": 3296
+        }
+      }
+    ],
+    "perf5_mean_seconds": 93.0705,
+    "perf6_mean_seconds": 48.5085,
+    "compared_after_decompression": [
+      "split.tsv",
+      "cdna.fq.gz",
+      "tail_breaks.tsv.gz",
+      "split.tsv.summary.txt",
+      "cdna.fq.gz.summary.txt"
+    ],
+    "speedup": 1.919,
+    "elapsed_reduction_percent": 47.88
+  },
+  "fastq_to_bam": {
+    "input": "First 12000 reads of each of E13_1E shards 39 and 40",
+    "reference": "GRCm39",
+    "settings": "--threads 8 --fulllength all --resolve-supported-ties; perf.6 with --stream-orientation",
+    "measured": "Docker start, FASTQs to sorted BAM, BAI and QC, including reference and index verification when reusing. Excludes wheel installation, WDL staging and downstream quantification.",
+    "perf5_previous_run": {
+      "wall_seconds": 107.377,
+      "index_loads": 1,
+      "index_seconds": [
+        77.346
+      ],
+      "records": 11148,
+      "qc": {
+        "raw_fastq_reads": 24000,
+        "model_reads": 19847,
+        "barcode_corrected_reads": 10270,
+        "valid_reads": 10270,
+        "aligned_mapped_reads": 10259,
+        "cb_assigned_reads": 11421,
+        "cdna_emitted_reads": 10270
+      }
+    },
+    "perf6": [
+      {
+        "wall_seconds": 95.369,
+        "index_loads": 1,
+        "index_seconds": [
+          67.061
+        ],
+        "records": 11148,
+        "qc": {
+          "raw_fastq_reads": 24000,
+          "model_reads": 19847,
+          "barcode_corrected_reads": 10270,
+          "valid_reads": 10270,
+          "aligned_mapped_reads": 10259,
+          "cb_assigned_reads": 11421,
+          "cdna_emitted_reads": 10270
+        }
+      },
+      {
+        "wall_seconds": 97.698,
+        "index_loads": 1,
+        "index_seconds": [
+          69.789
+        ],
+        "records": 11148,
+        "qc": {
+          "raw_fastq_reads": 24000,
+          "model_reads": 19847,
+          "barcode_corrected_reads": 10270,
+          "valid_reads": 10270,
+          "aligned_mapped_reads": 10259,
+          "cb_assigned_reads": 11421,
+          "cdna_emitted_reads": 10270
+        }
+      }
+    ],
+    "perf6_reuse": [
+      {
+        "wall_seconds": 50.799,
+        "index_loads": 1,
+        "index_seconds": [
+          9.528
+        ],
+        "records": 11148,
+        "qc": {
+          "raw_fastq_reads": 24000,
+          "model_reads": 19847,
+          "barcode_corrected_reads": 10270,
+          "valid_reads": 10270,
+          "aligned_mapped_reads": 10259,
+          "cb_assigned_reads": 11421,
+          "cdna_emitted_reads": 10270
+        }
+      },
+      {
+        "wall_seconds": 49.799,
+        "index_loads": 1,
+        "index_seconds": [
+          9.769
+        ],
+        "records": 11148,
+        "qc": {
+          "raw_fastq_reads": 24000,
+          "model_reads": 19847,
+          "barcode_corrected_reads": 10270,
+          "valid_reads": 10270,
+          "aligned_mapped_reads": 10259,
+          "cb_assigned_reads": 11421,
+          "cdna_emitted_reads": 10270
+        }
+      }
+    ],
+    "perf6_mean_seconds": 96.5335,
+    "perf6_reuse_mean_seconds": 50.299,
+    "reuse_vs_rebuilding_in_perf6": {
+      "speedup": 1.919,
+      "elapsed_reduction_percent": 47.89
+    },
+    "same_sequence_dictionary": true,
+    "same_ordered_sam_records": true,
+    "same_qc_layout_qc_and_decompressed_tail_breaks": true,
+    "prebuild_seconds": 138.094,
+    "prebuild_size_bytes": 9500030636,
+    "break_even_samples_for_this_timing_only": 3
+  },
+  "workflow_tests": {
+    "isoPrep_same_four_records_and_qc": true,
+    "isoFlora_matching_decompressed_matrix_files": 54,
+    "reference_sha256_mismatch_rejected": true
+  }
+}

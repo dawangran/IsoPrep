@@ -204,12 +204,13 @@ class SupportTests(unittest.TestCase):
             shutil.copyfile(fq, p)
             return p
 
-        def align(fq, ref, folder, *args):
-            with gzip.open(fq, 'rt') as stream:
-                emitted[folder.name] = [r.rstrip() for r in list(stream)[::4]]
-            bam = folder / 'test.bam'
-            bam.touch()
-            return bam
+        def align(files, ref, folder, *args, output):
+            self.assertEqual([fq.parent.parent.name for fq in files], ['a', 'b'])
+            for fq in files:
+                with gzip.open(fq, 'rt') as stream:
+                    emitted[fq.parent.parent.name] = [r.rstrip() for r in list(stream)[::4]]
+            output.touch()
+            return output
 
         for sample, flag in [('default', []), ('supported', ['--supported-correction']),
                              ('resolved', ['--resolve-supported-ties'])]:

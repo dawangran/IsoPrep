@@ -7,10 +7,11 @@ artifact path for the next stage.
 """
 
 from pathlib import Path
-from typing import Literal
 import shlex
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from typing import Literal, Optional, Sequence, Union
 
 from .logging import setup_logger
 from .config import ToolPaths, AdapterModel, Defaults
@@ -39,29 +40,58 @@ def cutadapt_stage(
     df: Defaults,
     threads: int,
     fullength: Literal["only", "all"],
+    stream: bool = False,
 ) -> Path:
-    """Run adapter/TSO processing and return trimmed FASTQ."""
+    """Run adapter/TSO processing, optionally piping the intermediate FASTQ."""
+    if fullength not in ("only", "all"):
+        raise ValueError(f"Invalid --fulllength value: {fullength}")
     safe_mkdir(outdir / "01.barcode")
     fq1 = outdir / "01.barcode" / "model.read1_model.fq.gz"
     fq2 = outdir / "01.barcode" / "model.read1_model_trim.fq.gz"
     hits = outdir / "01.barcode" / "hits.tsv"
     out1 = outdir / "01.barcode" / "read1_model.out"
     out2 = outdir / "01.barcode" / "tso.out"
-    cmd1 = (
-        f'{tools.cutadapt} -j {threads} -g "{model.model}" -o {fq1} {fq} '
-        f'--revcomp --action=retain -m {df.min_read1_len} --rename="{{header}}" --discard-untrimmed > {out1}'
-    )
-    run_cmd(cmd1)
+    clip_threads = max(1, threads // 3) if stream else threads
+    cut_threads = max(1, threads - clip_threads) if stream else threads
+    intermediate = "-" if stream else str(fq1)
+    cut = [*shlex.split(str(tools.cutadapt)), "-j", str(cut_threads), "-g", model.model,
+           "-o", intermediate, str(fq), "--revcomp", "--action=retain", "-m",
+           str(df.min_read1_len), "--rename={header}", "--discard-untrimmed"]
+    clip = [*shlex.split(str(tools.tsoclip)), "--fastq", intermediate, "--tso", model.tso,
+            "--threads", str(clip_threads), "--tail-window", "100", "--tso-max-mm", "4",
+            "--tso-max-shift", "4", "--tso-min-overlap", "18", "--tso-max-mmr", "0.20",
+            "--tso-max-hits", "10", "--min-spacing", "6", "--n-as-match", "--batch-size",
+            "40000", "--out-tsv", "/dev/null" if stream else str(hits), "--no-json",
+            "--gzip-level", "1", "--gzbuf-kb", "1024"]
     if fullength == "only":
-        cmd2 = (
-            f'{tools.tsoclip} --fastq {fq1} --tso {model.tso} --threads 8 --tail-window 100 --tso-max-mm 4 --tso-max-shift 4 --tso-min-overlap 18 --tso-max-mmr 0.20  --tso-max-hits 10 --min-spacing 6 --n-as-match  --batch-size 40000  --out-tsv {hits} --batch-size 40000 --no-json --gzip-level 1 --gzbuf-kb 1024 --emit-only-hit 1   --out-trim-fastq {fq2} 2> {out2}')
-    elif fullength == "all":
-        cmd2 = (
-            f'{tools.tsoclip} --fastq {fq1} --tso {model.tso} --threads 8 --tail-window 100 --tso-max-mm 4 --tso-max-shift 4 --tso-min-overlap 18 --tso-max-mmr 0.20  --tso-max-hits 10 --min-spacing 6 --n-as-match  --batch-size 40000  --out-tsv {hits} --batch-size 40000 --no-json --gzip-level 1 --gzbuf-kb 1024 --out-trim-fastq {fq2} 2> {out2}')
-    else:
-        raise ValueError(f"Invalid --fulllength value: {fullength}")
+        clip.extend(["--emit-only-hit", "1"])
+    if not stream:
+        run_cmd(f"{shlex.join(cut)} > {shlex.quote(str(out1))}")
+        clip.extend(["--out-trim-fastq", str(fq2)])
+        run_cmd(f"{shlex.join(clip)} 2> {shlex.quote(str(out2))}")
+        return fq2
 
-    run_cmd(cmd2)
+    # With -o - cutadapt writes its summary to stderr. TSOclip accepts plain
+    # FASTQ on stdin, so no intermediate compression or decompression is needed.
+    with TemporaryDirectory(dir=fq2.parent, prefix="orient-") as folder:
+        tmp = Path(folder)
+        clip.extend(["--out-trim-fastq", str(tmp / fq2.name)])
+        logger.info("$ %s | %s", shlex.join(cut), shlex.join(clip))
+        with (tmp / out1.name).open("wb") as summary, (tmp / out2.name).open("wb") as stats:
+            with subprocess.Popen(cut, stdout=subprocess.PIPE, stderr=summary) as upstream:
+                try:
+                    with subprocess.Popen(clip, stdin=upstream.stdout, stderr=stats) as downstream:
+                        upstream.stdout.close()
+                        if downstream.wait():
+                            raise subprocess.CalledProcessError(downstream.returncode, clip)
+                except BaseException:
+                    upstream.terminate()
+                    raise
+                if upstream.wait():
+                    raise subprocess.CalledProcessError(upstream.returncode, cut)
+        # Do not replace results from an earlier run if either program fails.
+        for destination in (fq2, out1, out2):
+            (tmp / destination.name).replace(destination)
     return fq2
 
 def seqkit_slice(fq_retain: Path, outdir: Path, tools: ToolPaths, model: AdapterModel, threads: int):
@@ -131,13 +161,32 @@ def scan_layout(retained: Path, outdir: Path, whitelist: Path, valid_list: Path,
     return merged
 
 
-def align_reads(fq_merged: Path, ref_fasta: Path, outdir: Path, tools: ToolPaths, threads: int) -> Path:
-    """Align merged reads while preserving FASTQ+ tags in the BAM QNAME."""
-    bam_dir = outdir / "02.align"
-    safe_mkdir(bam_dir)
-    bam = bam_dir / "aln.cDNA.sorted.bam"
-    run_cmd(
-        f'{tools.minimap2} -t {threads} -ax splice -k14 --secondary=no -C5 -p 0.9 -G 200k --MD -Y --cs=long '
-        f'{ref_fasta} {fq_merged} | {tools.samtools} sort -@{max(1, threads//2)} -O BAM -o {bam}'
-    )
+def align_reads(fq_merged: Union[Path, Sequence[Path]], ref_fasta: Path, outdir: Path,
+                tools: ToolPaths, threads: int, *, output: Optional[Path] = None) -> Path:
+    """Map independent cDNA files in order using a single splice index and coordinate sort."""
+    reads = [fq_merged] if isinstance(fq_merged, Path) else list(fq_merged)
+    if not reads:
+        raise ValueError("Expected at least one cDNA file")
+    bam = output or outdir / "02.align" / "aln.cDNA.sorted.bam"
+    safe_mkdir(bam.parent)
+    mapper = [tools.minimap2, "-t", str(threads), "-ax", "splice", "-k14", "--secondary=no",
+              "-C5", "-p", "0.9", "-G", "200k", "--MD", "-Y", "--cs=long",
+              str(ref_fasta), *map(str, reads)]
+    # samtools can sort a truncated SAM when minimap2 exits early. Only publish
+    # the BAM after both children succeed, including when reusing a workdir.
+    with TemporaryDirectory(dir=bam.parent, prefix="align-") as folder:
+        staged = Path(folder) / "sorted.bam"
+        sorter = [tools.samtools, "sort", f"-@{max(1, threads//2)}", "-O", "BAM", "-o", str(staged)]
+        logger.info("$ %s | %s", shlex.join(mapper), shlex.join(sorter))
+        with subprocess.Popen(mapper, stdout=subprocess.PIPE) as proc:
+            try:
+                subprocess.run(sorter, stdin=proc.stdout, check=True)
+            except BaseException:
+                proc.terminate()
+                raise
+            finally:
+                proc.stdout.close()
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, mapper)
+        staged.replace(bam)
     return bam

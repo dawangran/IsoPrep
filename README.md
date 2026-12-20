@@ -24,8 +24,13 @@ It provides:
 
 ## Installation
 
-The [perf.4 package and benchmark results](releases/perf4/README.md) include
-the tested wheel, a SHA-256 checksum, and the recall and runtime comparisons.
+[Download the IsoPrep perf.6 and IsoFlora WDL toolkit](https://github.com/dawangran/IsoPrep/releases/download/v0.2.0rc3-perf.6/IsoPrep-perf6-IsoFlora-WDL.zip)
+for the pinned wheel, preprocessing and quantification workflows, input templates and synthetic examples.
+The [release page](https://github.com/dawangran/IsoPrep/releases/tag/v0.2.0rc3-perf.6) includes the ZIP checksum.
+
+See the [perf.6 package and benchmark results](releases/perf6/README.md)
+for the tested wheel, checksums, WDL workflows and runtime comparisons.
+The [perf.4 results](releases/perf4/README.md) include earlier recall comparisons.
 
 ### From source (recommended)
 
@@ -153,9 +158,9 @@ other equally close candidate, including insertion/deletion alternatives,
 must have zero. These reads enter the emitted cDNA and downstream BAM with
 the chosen CB and the observed UMI. Their rows carry the rule
 `SUB2_MULTI_SUPPORTED`, counted in `RULE_SUB2_MULTI_SUPPORTED` in layout QC.
-For compressed input and at least two requested threads, evidence indexing uses
-`pigz` when installed, with one decompression process. Single-thread jobs and
-installations without `pigz` use Python gzip for this step.
+For gzip input and at least two requested threads, evidence indexing prefers
+`isal.igzip_threaded`, then `pigz`, then Python gzip. Single-thread evidence
+indexing uses Python gzip.
 The caller reuses the same sample index and makes this decision during the
 normal scan. Use `--keep-intermediate` for the complete per-read decision table.
 
@@ -164,6 +169,41 @@ the UMI. `--strict-umi` additionally withholds flagged calls with an apparently
 exact TAG3 and a terminal T in the observed UMI. Genuine UMIs can end in T.
 A substitution interrupting poly(T) or a transcript starting with T also
 limits how precisely the transcript boundary can be determined from the read.
+
+## Running multiple FASTQ files efficiently
+
+[IsoPrep perf.6](releases/perf6/README.md) supports reusable splice indexes and
+optional ISA-L gzip acceleration. Install with `python -m pip install '.[fast]'`
+for the latter. For repeated runs with the same genome, add
+`--index-cache /path/to/persistent/cache` to your existing command, or build a
+portable pair once and pass it explicitly.
+
+```bash
+isoprep-index --ref genome.fa --out-dir reference-index --threads 8
+isoprep --fastqs part1.fastq.gz part2.fastq.gz --sample S1 \
+  --ref genome.fa --map-index reference-index/genome.mmi \
+  --whitelist barcode10bp.txt --threads 8 --resolve-supported-ties
+```
+
+Keep `genome.mmi.json` adjacent or pass `--map-manifest`. Use trusted indexes
+from the same minimap2 version. The workflow validates both files against the
+FASTA and splice settings. Keep the FASTA for downstream analyses. Add
+`--stream-orientation` with the bundled Hamming TSOclip to avoid an intermediate
+FASTQ and hit table. This mode requires TSOclip support for stdin.
+
+The default layout pipeline keeps the original FASTQ boundaries
+for held-out barcode evidence. In layout mode it passes the resulting cDNA files
+in order to one minimap2 process and one coordinate sort. This also avoids the
+merge and second sort for a single FASTQ. Use one invocation per library.
+
+With `--threads 8` and no explicit `--procs`, two or more FASTQs use two
+preprocessing jobs with four threads each and eight mapping threads. The
+automatic scheduler caps preprocessing at four jobs. Explicit `--procs` keeps
+the per-file thread convention. For example, `--threads 4 --procs 2` requests
+four threads per file and eight mapping threads with two or more files.
+Allow additional CPU and temporary storage for compression, sorting and
+checking unique read IDs. Legacy mode and `--keep-intermediate` preserve
+per-file BAMs during processing and default to one job.
 
 ## Output structure
 
@@ -215,8 +255,11 @@ the `|||` suffix while converting the values to BAM optional tags.
 | `--rescue-evidence-ties` | No | `False` | Include the rescue audit and use held-out evidence to report supported two-edit ties. |
 | `--fulllength` | No | `only` | TSO filter mode: `only` or `all`. |
 | `--workdir` | No | `work` | Working directory root. |
-| `--threads` | No | `16` | Threads per FASTQ task. |
-| `--procs` | No | `1` | Number of FASTQs processed in parallel. |
+| `--threads` | No | `16` | Total mapper threads in automatic mode, threads per FASTQ with explicit `--procs`. |
+| `--procs` | No | auto | Concurrent FASTQ jobs during preprocessing. |
+| `--index-cache` | No | unset | Persistent directory for automatic lookup and creation of validated mapper indexes. |
+| `--map-index`, `--map-manifest` | No | unset | Explicit index and JSON metadata for primary alignment. Mutually exclusive with `--index-cache`. |
+| `--stream-orientation` | No | off | Pipe cutadapt output to compatible TSOclip with at least two threads per file in compact layout runs. |
 | `--keep-intermediate` | No | `False` | Keep `tmp/` intermediate files. |
 | `--qc-debug` | No | `False` | Print per-FASTQ QC parsing debug logs. |
 | `--shards` | No | `32` | Legacy compatibility parameter (unused in no-UMI flow). |
@@ -238,7 +281,7 @@ the `|||` suffix while converting the values to BAM optional tags.
 | `model_reads` | Reads retained by model/TSO filtering | `read1_model.out` and `tso.out` | Parse `Reads written(...)`; if `tso.out` has `trimmed_written=...`, it overrides | `tso.out` has final priority |
 | `barcode_corrected_reads` | Historical count of reads with successful CB correction and FASTQ emission | Per-FASTQ scan summary | Prefer `FASTQ_OUTPUT`, fallback `CORR_BOTH_OK` | Summed across FASTQs |
 | `valid_reads` | Reads kept after `add_cb_umi_db` join/filter | `tmp/<fq>/01.barcode/*.summary.txt` | Prefer `model.retain.mask.drc.merge.valid.fq.gz.summary.txt`, otherwise scan `*.summary.txt` for `OUT_KEPT`/`OUT_KEPT(joined)` | Summed across FASTQs |
-| `aligned_mapped_reads` | Primary mapped aligned reads | `tmp/<fq>/02.align/*.bam` (or recursive fallback) | `samtools view -c -F 2308` (exclude unmapped/secondary/supplementary) | Summed across FASTQs |
+| `aligned_mapped_reads` | Primary mapped aligned reads | Final sample BAM in compact layout mode, otherwise per-file BAMs | `samtools view -c -F 2308` | Excludes unmapped, secondary and supplementary records |
 | `cb_assigned_reads` | Reads with a unique corrected 20-base CB | Layout scan summaries | Sum of `CB_ASSIGNED` | Layout mode |
 | `cdna_emitted_reads` | Reads passing UMI, tail and insert checks and written to cDNA FASTQ | Layout scan summaries | Sum of `FASTQ_OUTPUT` | Layout mode |
 

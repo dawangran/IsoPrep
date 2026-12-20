@@ -1,0 +1,17 @@
+{
+  "IsoPrepAnalysis.SampleID": "E13_1E",
+  "IsoPrepAnalysis.FastqFile": [
+    "input/part39.fastq.gz",
+    "input/part40.fastq.gz"
+  ],
+  "IsoPrepAnalysis.WhiteFile": "input/cell_to_barcodes.csv",
+  "IsoPrepAnalysis.ValidFile": "input/selected_cells.csv",
+  "IsoPrepAnalysis.Ref": "input/mouse.fa",
+  "IsoPrepAnalysis.Fulllength": "all",
+  "IsoPrepAnalysis.ResolveSupportedTies": true,
+  "IsoPrepAnalysis.includeTemp": false,
+  "IsoPrepAnalysis.Cpu": 8,
+  "IsoPrepAnalysis.Mem": 128,
+  "IsoPrepAnalysis.Procs": 4,
+  "IsoPrepAnalysis.IsoPrepWheel": "isoprep-0.2.0rc3+perf.6-py3-none-any.whl"
+}

@@ -1,14 +1,21 @@
 """Held-out evidence from unchanged barcode pairs and exact tails."""
 import gzip
+import heapq
 import re
 import shutil
 import sqlite3
 import subprocess
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zlib import crc32
+
+try:
+    # Optional in a standalone installation, bundled with cutadapt in the image.
+    from isal import igzip_threaded
+except ImportError:
+    igzip_threaded = None
 
 from .barcode_layout import TAG1, TAG2, TAG3
 from .scan_layout import batches
@@ -78,13 +85,90 @@ _UPSERT = '''INSERT INTO support(pair,grp,umi1,umi2) VALUES(?,?,?,NULL)
              WHERE support.umi2 IS NULL AND support.umi1 != excluded.umi1'''
 
 
+class _ReadIDs:
+    """Check full IDs with bounded sorted runs instead of random disk inserts."""
+    max_rows = 250_000
+    max_bytes = 12 << 20
+    fan_in = 32
+
+    def __init__(self, folder, inputs):
+        self.folder = Path(folder)
+        self.sources = [source for source, _ in inputs]
+        # A FASTQ ID ends at the first whitespace, so tab and LF are unambiguous.
+        # Sorting the fixed-width suffix also orders repeated IDs by input file.
+        width = len(str(len(inputs)))
+        self.suffix = [f'\t{i:0{width}d}\n'.encode() for i in range(len(inputs))]
+        self.rows = []
+        self.size = 0
+        self.runs = []
+
+    def add(self, rid, number):
+        row = rid.encode() + self.suffix[number]
+        self.rows.append(row)
+        self.size += len(row)
+        if len(self.rows) >= self.max_rows or self.size >= self.max_bytes:
+            self._flush()
+
+    def _flush(self):
+        self.rows.sort()
+        path = self.folder / f'ids-{len(self.runs)}'
+        with path.open('wb', buffering=1 << 20) as stream:
+            stream.writelines(self.rows)
+        self.runs.append(path)
+        self.rows.clear()
+        self.size = 0
+
+    @staticmethod
+    @contextmanager
+    def _merged(paths, pending=()):
+        with ExitStack() as stack:
+            streams = [stack.enter_context(p.open('rb', buffering=512 << 10)) for p in paths]
+            yield heapq.merge(*streams, pending)
+
+    def _check(self, rows):
+        previous = None
+        for row in rows:
+            rid, number = row.rsplit(b'\t', 1)
+            if rid == previous:
+                source = self.sources[int(number)]
+                raise ValueError(f'Duplicate read ID in barcode evidence inputs: {source}')
+            previous = rid
+
+    def finish(self):
+        # The final partial run is already resident. Avoid writing and rereading it.
+        self.rows.sort()
+        if not self.runs:
+            return self._check(self.rows)
+        level = 0
+        while len(self.runs) > self.fan_in:
+            merged = []
+            for i in range(0, len(self.runs), self.fan_in):
+                batch = self.runs[i:i+self.fan_in]
+                output = self.folder / f'merge-{level}-{i}'
+                with self._merged(batch) as rows, output.open('wb', buffering=1 << 20) as stream:
+                    stream.writelines(rows)
+                merged.append(output)
+                for path in batch:
+                    path.unlink()
+            self.runs = merged
+            level += 1
+        with self._merged(self.runs, self.rows) as rows:
+            self._check(rows)
+
+
 class _RetryWithGzip(Exception):
     """An external decoder could not consume the entire input."""
 
 
 @contextmanager
 def _open_seed_fastq(path, threads):
-    pigz = shutil.which('pigz') if threads > 1 and path.suffix == '.gz' and path.is_file() else None
+    """Read text FASTQ, preserving gzip validation and the single-thread replay path."""
+    compressed = threads > 1 and path.suffix == '.gz' and path.is_file()
+    if compressed and igzip_threaded is not None:
+        with igzip_threaded.open(path, 'rt') as stream:
+            yield stream
+        return
+    pigz = shutil.which('pigz') if compressed else None
     if pigz:
         # pigz also recognizes ZIP and zlib streams. Keep gzip's input contract.
         with path.open('rb') as probe:
@@ -95,8 +179,8 @@ def _open_seed_fastq(path, threads):
         with opener(path, 'rt') as stream:
             yield stream
         return
-    # One inflate process overlaps the Python seed scan within the thread budget.
-    with subprocess.Popen([pigz, '-dc', '-p', '1', '--', str(path.resolve())],
+    # pigz 2.6 needs verbose mode to signal ignored zero-padded gzip members.
+    with subprocess.Popen([pigz, '-v', '-dc', '-p', '1', '--', str(path.resolve())],
                           stdout=subprocess.PIPE, text=True) as child:
         try:
             with child.stdout as stream:
@@ -126,13 +210,11 @@ def _build_support(inputs, words, labels, db_path, strict_umi, threads):
     dest.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=dest.parent, prefix='barcode-evidence-') as folder:
         index = Path(folder) / 'support.sqlite'
-        with closing(sqlite3.connect(str(index))) as db, closing(sqlite3.connect('')) as seen:
-            # The disk-backed ID index is private to this build and discarded on close.
-            for con in (db, seen):
-                con.execute('PRAGMA journal_mode=OFF')
-                con.execute('PRAGMA synchronous=OFF')
-                con.execute('PRAGMA cache_size=-32768')
-            seen.execute('CREATE TABLE ids (id TEXT PRIMARY KEY) WITHOUT ROWID')
+        seen = _ReadIDs(folder, inputs)
+        with closing(sqlite3.connect(str(index))) as db:
+            db.execute('PRAGMA journal_mode=OFF')
+            db.execute('PRAGMA synchronous=OFF')
+            db.execute('PRAGMA cache_size=-32768')
             db.execute('CREATE TABLE sources (name TEXT PRIMARY KEY, grp INTEGER NOT NULL) WITHOUT ROWID')
             db.execute('CREATE TABLE support (pair TEXT, grp INTEGER, umi1 TEXT NOT NULL, umi2 TEXT, '
                        'PRIMARY KEY(pair,grp)) WITHOUT ROWID')
@@ -142,7 +224,6 @@ def _build_support(inputs, words, labels, db_path, strict_umi, threads):
                 path = Path(fastq)
                 with _open_seed_fastq(path, threads) as stream:
                     for batch in batches(stream, size=1024):
-                        ids = []
                         seeds = []
                         for header, seq, _ in batch:
                             seed = _seed(seq, words, labels, strict_umi)
@@ -151,15 +232,12 @@ def _build_support(inputs, words, labels, db_path, strict_umi, threads):
                             if seed is None and group == -1:
                                 continue
                             rid = header.split(None, 1)[0]
-                            ids.append((rid,))
+                            seen.add(rid, number)
                             if seed:
                                 bucket = group if group != -1 else crc32(rid.encode()) & 1
                                 seeds.append((seed[0], bucket, seed[1]))
-                        try:
-                            seen.executemany('INSERT INTO ids VALUES (?)', ids)
-                        except sqlite3.IntegrityError as exc:
-                            raise ValueError(f'Duplicate read ID in barcode evidence inputs: {source}') from exc
                         db.executemany(_UPSERT, seeds)
+            seen.finish()
             db.commit()
         index.replace(dest)
     return dest

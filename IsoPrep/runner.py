@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Single-sample multi-FASTQ orchestrator.
-
-Pipeline behavior is intentionally preserved, while QC statistics are parsed
-from stage outputs and final artifacts are written to ``01.data``.
-"""
+"""Single-sample multi-FASTQ preprocessing and coordinate-sorted BAM output."""
 
 from __future__ import annotations
 
@@ -22,6 +18,7 @@ from tempfile import TemporaryDirectory
 from typing import Optional, Tuple
 
 from .logging import setup_logger
+from .reference_index import alignment_reference
 from .utils import safe_mkdir, symlink_force, run_cmd
 from .config import ToolPaths, AdapterModel, Defaults, ShardedParams
 from . import stages
@@ -121,31 +118,19 @@ def parse_addcb_summary(bc_dir: Path) -> int:
     return 0
 
 
-def count_bam_reads(bam: Path, tools: ToolPaths, unique_only: bool = True) -> int:
+def count_bam_reads(bam: Path, tools: ToolPaths, unique_only: bool = True, threads: int = 1) -> int:
     """Count mapped reads with samtools.
     If unique_only=True, count only primary alignments (exclude secondary/supplementary/unmapped)."""
-    if not bam or not bam.exists():
-        logger.warning(f"[QC] BAM not found for counting: {bam}")
-        return 0
-    if unique_only:
-        # 2308 = unmapped(4) + secondary(256) + supplementary(2048)
-        flag = "-F 2308"
-    else:
-        # only drop unmapped
-        flag = "-F 4"
-    cmd = f'{tools.samtools} view -c {flag} {bam}'.strip()
-    try:
-        out = subprocess.check_output(cmd, shell=True, text=True)
-        return int(out.strip())
-    except Exception as e:
-        logger.warning(f"[QC] samtools count failed for {bam}: {e}")
-        return 0
+    # 2308 = unmapped(4) + secondary(256) + supplementary(2048)
+    cmd = [tools.samtools, "view", "-c", "-F", "2308" if unique_only else "4",
+           "-@", str(min(4, threads - 1)), str(bam)]
+    return int(subprocess.check_output(cmd, text=True).strip())
 
 
-def orient_fastq(fq, sample_dir, tools, model, df, threads, fullength):
+def orient_fastq(fq, sample_dir, tools, model, df, threads, fullength, stream=False):
     tmpdir = sample_dir / "tmp" / fastq_basename(fq)
     safe_mkdir(tmpdir)
-    return stages.cutadapt_stage(fq, tmpdir, tools, model, df, threads, fullength)
+    return stages.cutadapt_stage(fq, tmpdir, tools, model, df, threads, fullength, stream)
 
 
 def _run_tasks(function, tasks, procs):
@@ -160,12 +145,12 @@ def process_one_fastq(
     valid_list: Path, tools: ToolPaths, model: AdapterModel,
     df: Defaults, threads: int, final_dir: Path, fullength: str,
     barcode_mode: str = "layout", strict_umi: bool = False, tail_mode: str = "one-break",
-    tail_rows_only: bool = False, retain: Optional[Path] = None, support_db: Optional[Path] = None,
+    tail_rows_only: bool = False, joint_alignment: bool = False, stream: bool = False,
+    retain: Optional[Path] = None, support_db: Optional[Path] = None,
     resolve_supported_ties: bool = False
 ) -> Path:
     """
-    Process one FASTQ to a QNAME-tagged BAM under tmp/, and symlink it into final_dir.
-    Return the symlinked BAM path for downstream sample-level merge.
+    Return tagged cDNA for joint alignment, or a BAM link for per-file processing.
     """
     fq = fq.resolve()
     fq_basename = fastq_basename(fq)
@@ -174,7 +159,7 @@ def process_one_fastq(
 
     if retain is None:
         logger.info(f"[{sample}/{fq.name}] 1) cutadapt")
-        retain = orient_fastq(fq, sample_dir, tools, model, df, threads, fullength)
+        retain = orient_fastq(fq, sample_dir, tools, model, df, threads, fullength, stream)
 
     if barcode_mode == "layout":
         shared = {"support_db": support_db, "support_source": fq_basename} if support_db is not None else {}
@@ -188,6 +173,13 @@ def process_one_fastq(
         _, r1_flt = stages.scan_cb_umi(r1, tmpdir, whitelist, threads, tools)
         merged_fq = stages.add_cb_umi(r1_flt, r2, tmpdir, sample, valid_list, model, tools)
 
+    if joint_alignment:
+        # The compact tail report reads only the decision table. Full audits
+        # and CB-only analysis still need the oriented FASTQ.
+        if tail_rows_only and retain == tmpdir / "01.barcode" / "model.read1_model_trim.fq.gz":
+            retain.unlink()
+        return merged_fq
+
     logger.info(f"[{sample}/{fq.name}] 5) minimap2 + samtools (preserve tagged QNAME)")
     aligned_bam = stages.align_reads(merged_fq, ref_fasta, tmpdir, tools, threads)
 
@@ -199,14 +191,15 @@ def process_one_fastq(
 
 # -------------------- post-hoc QC aggregator (file parsing, robust paths) --------------------
 def aggregate_qc_from_tmp(sample_dir: Path, tools: ToolPaths, debug: bool = False,
-                          fastq_dirs=None, scan_name: str = "split.tsv") -> Tuple[int, int, int, int, int]:
+                          fastq_dirs=None, scan_name: str = "split.tsv",
+                          sample_bam: Optional[Path] = None, threads: int = 1) -> Tuple[int, int, int, int, int]:
     """
     Scan each FASTQ subdirectory under ``sample_dir/tmp`` and aggregate:
       raw (cutadapt #1; read1_model.out)
       full_len (cutadapt #1; read1_model.out; fallback to tso.out)
       bc_corrected (split.tsv.summary.txt: FASTQ_OUTPUT preferred, fallback CORR_BOTH_OK)
       valid (*.summary.txt: KEPT)
-      aligned_mapped (samtools view -c -F 4 on aligned BAM)
+      aligned_mapped (samtools view -c -F 2308 on the sample or per-file BAMs)
     Compatible directory names: ``01.barcode`` or ``barcode``; ``02.align`` or ``align``;
     and fallback to ``rglob`` search when needed.
     Also logs parsed QC per FASTQ subdirectory; when ``debug=True`` it logs source file paths.
@@ -256,7 +249,10 @@ def aggregate_qc_from_tmp(sample_dir: Path, tools: ToolPaths, debug: bool = Fals
 
         # aligned BAM
         aln_bam = None
-        if aln_dir:
+        if sample_bam is not None:
+            # Ignore stale per-file alignments left by a previous debug run.
+            pass
+        elif aln_dir:
             cand = aln_dir / "aln.cDNA.bam"
             if cand.exists():
                 aln_bam = cand
@@ -274,13 +270,13 @@ def aggregate_qc_from_tmp(sample_dir: Path, tools: ToolPaths, debug: bool = Fals
             if debug:
                 logger.info(f"[QC-debug] {fq_dir.name} align: {aln_bam} -> aligned_mapped={a}")
             aln += a
-        else:
+        elif sample_bam is None:
             logger.warning(f"[QC] aligned BAM not found under: {aln_dir or fq_dir}")
 
         # summary log: QC for each FASTQ subdirectory
         logger.info(
             f"[QC] {fq_dir.name}: raw={raw}, full_len={full_len}, "
-            f"bc_corrected={corr}, valid={valid}, aligned_mapped={aln}"
+            f"bc_corrected={corr}, valid={valid}" + (f", aligned_mapped={aln}" if sample_bam is None else "")
         )
 
         total_raw   += raw
@@ -289,16 +285,34 @@ def aggregate_qc_from_tmp(sample_dir: Path, tools: ToolPaths, debug: bool = Fals
         total_valid += valid
         total_aln   += aln
 
+    if sample_bam is not None:
+        total_aln = count_bam_reads(sample_bam, tools, threads=threads)
+        logger.info("[QC] %s: aligned_mapped=%d", sample_bam, total_aln)
     return total_raw, total_full, total_corr, total_valid, total_aln
+
+
+def _resources(nfiles, threads, procs, joint):
+    """With no explicit --procs, partition a single thread budget for the frontend."""
+    if procs is None:
+        jobs = min(nfiles, 4, max(1, threads // 4)) if joint else 1
+        return jobs, threads // jobs, threads
+    jobs = min(nfiles, procs)
+    return jobs, threads, threads * jobs if joint else threads
 
 # -------------------- main --------------------
 def main():
     ap = argparse.ArgumentParser(
-        description="IsoPrep: single-sample runner (multi-FASTQ -> per-FASTQ BAMs -> merged BAM; QC via file parsing; finals in 01.data)"
+        description="IsoPrep: preprocess one library and write a sorted BAM with QC to 01.data"
     )
     ap.add_argument("--fastqs", nargs="+", required=True, help="List of FASTQ files (all belong to the same sample)")
     ap.add_argument("--sample", required=True, help="Sample ID for this run")
     ap.add_argument("--ref", required=True, help="Reference FASTA for minimap2")
+    ap.add_argument("--map-index", type=Path, default=os.getenv("ISOPREP_MAP_INDEX"),
+                    help="Verified splice k14 index produced by isoprep-index")
+    ap.add_argument("--map-manifest", type=Path, default=os.getenv("ISOPREP_MAP_MANIFEST"),
+                    help="Index metadata (default: <index>.json)")
+    ap.add_argument("--index-cache", type=Path, default=os.getenv("ISOPREP_INDEX_CACHE"),
+                    help="Build or reuse a validated index in this persistent directory")
     ap.add_argument("--whitelist", required=True, help="CB whitelist for scan_cb_umi")
     ap.add_argument("--valid-list", default="", help="valid.cell.tsv (optional)")
     ap.add_argument("--barcode-mode", choices=["layout", "legacy"], default="layout",
@@ -323,10 +337,13 @@ def main():
                          "exclusive held-out UMI support for the full pair")
     ap.add_argument("--fulllength", choices=["only", "all"], default="only", help="TSO filtering mode")
     ap.add_argument("--workdir", default="work", help="Working directory")
-    ap.add_argument("--threads", type=int, default=16, help="Threads per FASTQ")
-    ap.add_argument("--procs", type=int, default=1, help="Parallel FASTQs")
+    ap.add_argument("--threads", type=int, default=16, help="Total CPU budget, or threads per FASTQ with explicit --procs")
+    ap.add_argument("--procs", type=int, help="Parallel FASTQs (default: auto within --threads for compact layout runs)")
     ap.add_argument("--keep-intermediate", action="store_true",
                     help="Keep tmp/ intermediates. If not set, only final outputs in 01.data are kept.")
+    ap.add_argument("--stream-orientation", action="store_true",
+                    default=os.getenv("ISOPREP_STREAM_ORIENTATION") == "1",
+                    help="Pipe cutadapt to stdin-enabled TSOclip in compact layout runs")
     ap.add_argument("--qc-debug", action="store_true",
                     help="Print per-FASTQ QC file paths and parsed numbers")
     # Legacy sharding parameters (currently unused; retained for CLI compatibility).
@@ -347,7 +364,7 @@ def main():
     args.tail_mode = args.tail_mode or "one-break"
     if args.cb_only_gtf and not args.cb_only_gtf.is_file():
         ap.error(f"GTF file does not exist: {args.cb_only_gtf}")
-    if min(args.threads, args.procs) < 1:
+    if args.threads < 1 or (args.procs is not None and args.procs < 1):
         ap.error("--threads and --procs must be positive")
     fastqs = [Path(f).resolve() for f in args.fastqs]
     if len({fastq_basename(f) for f in fastqs}) != len(fastqs):
@@ -364,49 +381,56 @@ def main():
     wl = Path(args.whitelist).resolve()
     valid_list = Path(args.valid_list).resolve() if args.valid_list else None
 
-    # 1) Per-FASTQ → final_dir symlinked BAMs (UNCHANGED)
+    # Keep original FASTQ boundaries for held-out evidence and barcode calls.
+    joint = args.barcode_mode == "layout" and not args.keep_intermediate
+    jobs, per_file, mapping_threads = _resources(len(fastqs), args.threads, args.procs, joint)
+    try:
+        mapper_ref = alignment_reference(ref, tools.minimap2, mapping_threads, index=args.map_index,
+                                         manifest=args.map_manifest, cache=args.index_cache)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        ap.error(f"Reference index validation failed: {exc}")
+    stream = joint and args.stream_orientation and per_file >= 2
+    logger.info("FASTQs=%d, jobs=%d, threads/file=%d, joint_alignment=%s, mapping_threads=%d, streaming=%s",
+                len(fastqs), jobs, per_file, joint, mapping_threads, stream)
     tail_rows_only = (args.barcode_mode == "layout" and not
                       (args.keep_intermediate or args.pair_evidence or args.cb_only_gtf or args.rescue_evidence))
     scan_name = stages.layout_table_name(tail_rows_only)
-    tasks = [(fq, sample_dir, args.sample, ref, wl, valid_list, tools, model, df, args.threads, final_dir,
-              args.fulllength, args.barcode_mode, args.strict_umi, args.tail_mode, tail_rows_only) for fq in fastqs]
+    tasks = [(fq, sample_dir, args.sample, mapper_ref, wl, valid_list, tools, model, df, per_file, final_dir,
+              args.fulllength, args.barcode_mode, args.strict_umi, args.tail_mode, tail_rows_only, joint, stream)
+             for fq in fastqs]
     with ExitStack() as stack:
         if args.supported_correction:
             from .bin.barcode_support import build_support
             from .bin.scan_layout import load_inputs
 
-            orient_tasks = [(fq, sample_dir, tools, model, df, args.threads, args.fulllength) for fq in fastqs]
-            oriented = _run_tasks(orient_fastq, orient_tasks, args.procs)
+            orient_tasks = [(fq, sample_dir, tools, model, df, per_file, args.fulllength, stream) for fq in fastqs]
+            oriented = _run_tasks(orient_fastq, orient_tasks, jobs)
             sources = [(fastq_basename(fq), retained) for fq, retained in zip(fastqs, oriented)]
             db = Path(stack.enter_context(TemporaryDirectory(dir=sample_dir))) / "support.sqlite"
             words, labels = load_inputs(wl, valid_list)
             build_support(sources, words, labels, db, strict_umi=args.strict_umi, threads=args.threads)
             tasks = [task + (retained, db, args.resolve_supported_ties) for task, retained in zip(tasks, oriented)]
-        aligned_bams = _run_tasks(process_one_fastq, tasks, args.procs)
+        parts = _run_tasks(process_one_fastq, tasks, jobs)
 
-    
-    # 2) UMI correction is intentionally skipped: merge QNAME-tagged BAMs, then sort/index.
-    if not aligned_bams:
-        raise SystemExit("No per-FASTQ QNAME-tagged BAMs found under final_dir")
-    merged_bam = final_dir / f"{args.sample}.merged.bam"
-    run_cmd(
-        f"{tools.samtools} merge -f -@ {args.threads} -l 1 -o {merged_bam} "
-        + " ".join(map(str, aligned_bams))
-    )
+    # Joint mode maps all independently tagged cDNAs with one minimap2 process.
+    # Keep per-file BAMs and the intermediate merge for legacy/debug consumers.
     final_dedup_sorted = final_dir / f"{args.sample}.bam"
-    run_cmd(f"{tools.samtools} sort -@ {args.threads} -o {final_dedup_sorted} {merged_bam}")
-    run_cmd(f"{tools.samtools} index -@ {max(1, args.threads//2)} {final_dedup_sorted}")
+    if joint:
+        stages.align_reads(parts, mapper_ref, sample_dir, tools, mapping_threads, output=final_dedup_sorted)
+    else:
+        merged_bam = final_dir / f"{args.sample}.merged.bam"
+        run_cmd(f"{tools.samtools} merge -f -@ {args.threads} -l 1 -o {merged_bam} "
+                + " ".join(map(str, parts)))
+        run_cmd(f"{tools.samtools} sort -@ {args.threads} -o {final_dedup_sorted} {merged_bam}")
+    run_cmd(f"{tools.samtools} index -@ {max(1, mapping_threads//2)} {final_dedup_sorted}")
 
     # 3) Aggregate QC metrics across all FASTQs.
     raw, full_len, bc_corr, valid, aligned = aggregate_qc_from_tmp(
         sample_dir, tools, debug=args.qc_debug,
         fastq_dirs=[sample_dir / "tmp" / fastq_basename(f) for f in fastqs],
         scan_name=scan_name,
+        sample_bam=final_dedup_sorted if joint else None, threads=mapping_threads,
     )
-
-    bai = final_dir / f"{args.sample}.bam.bai"
-    if final_dedup_sorted.exists() and not bai.exists():
-        run_cmd(f"{tools.samtools} index -@ {max(1, args.threads//2)} {final_dedup_sorted}")
 
     qc_columns = ["sample", "raw_fastq_reads", "model_reads", "barcode_corrected_reads", "valid_reads",
                   "aligned_mapped_reads"]
