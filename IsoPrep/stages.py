@@ -11,7 +11,7 @@ import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from typing import Literal, Optional, Sequence, Union
+from typing import BinaryIO, Literal, Optional, Sequence, Union
 
 from .logging import setup_logger
 from .config import ToolPaths, AdapterModel, Defaults
@@ -161,6 +161,41 @@ def scan_layout(retained: Path, outdir: Path, whitelist: Path, valid_list: Path,
     return merged
 
 
+def _write_tagged_sam(source: BinaryIO, destination: BinaryIO) -> None:
+    """Move IsoPrep's FASTQ+ suffix into SAM fields before BAM encoding."""
+    # Keep the mapper's input names unchanged for tie breaking. Only parse
+    # the first column, even for long alignments with large MD and cs tags.
+    prefixes = (b"CB:Z:", b"UR:Z:", b"DB:Z:")
+    for line in source:
+        if line.startswith(b"@"):
+            destination.write(line)
+            continue
+        tab = line.find(b"\t")
+        qname = line[:tab]
+        read_id, *tags = qname.split(b"|||")
+        if (tab < 0 or not line.endswith(b"\n") or not read_id or len(tags) not in (2, 3)
+                or any(not tag.startswith(prefix) or len(tag) == len(prefix)
+                       for tag, prefix in zip(tags, prefixes))):
+            raise ValueError(f"Invalid IsoPrep SAM record, expected CB/UR and optional DB on {qname!r}")
+        destination.write(b"".join((read_id, line[tab:-1], b"\t", b"\t".join(tags), b"\n")))
+
+
+def _sort_tagged_sam(source: BinaryIO, command: Sequence[str]) -> None:
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as sorter:
+        try:
+            with sorter.stdin:
+                _write_tagged_sam(source, sorter.stdin)
+        except BrokenPipeError:
+            # Report samtools' exit status if it closed the pipe on error.
+            if sorter.wait() == 0:
+                raise
+        except BaseException:
+            sorter.terminate()
+            raise
+    if sorter.returncode:
+        raise subprocess.CalledProcessError(sorter.returncode, command)
+
+
 def align_reads(fq_merged: Union[Path, Sequence[Path]], ref_fasta: Path, outdir: Path,
                 tools: ToolPaths, threads: int, *, output: Optional[Path] = None) -> Path:
     """Map independent cDNA files in order using a single splice index and coordinate sort."""
@@ -177,10 +212,10 @@ def align_reads(fq_merged: Union[Path, Sequence[Path]], ref_fasta: Path, outdir:
     with TemporaryDirectory(dir=bam.parent, prefix="align-") as folder:
         staged = Path(folder) / "sorted.bam"
         sorter = [tools.samtools, "sort", f"-@{max(1, threads//2)}", "-O", "BAM", "-o", str(staged)]
-        logger.info("$ %s | %s", shlex.join(mapper), shlex.join(sorter))
+        logger.info("$ %s | move CB/UR/DB to SAM tags | %s", shlex.join(mapper), shlex.join(sorter))
         with subprocess.Popen(mapper, stdout=subprocess.PIPE) as proc:
             try:
-                subprocess.run(sorter, stdin=proc.stdout, check=True)
+                _sort_tagged_sam(proc.stdout, sorter)
             except BaseException:
                 proc.terminate()
                 raise

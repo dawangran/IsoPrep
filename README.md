@@ -24,6 +24,10 @@ It provides:
 
 ## Installation
 
+Use the [perf.7 wheel and matching WDL](releases/perf7/README.md) or install
+from source to get [BAM auxiliary tags](#output-structure) and plain read IDs.
+Previously released wheels and images retain their original output format.
+
 [Download the IsoPrep perf.6 and IsoFlora WDL toolkit](https://github.com/dawangran/IsoPrep/releases/download/v0.2.0rc3-perf.6/IsoPrep-perf6-IsoFlora-WDL.zip)
 for the pinned wheel, preprocessing and quantification workflows, input templates and synthetic examples.
 The [release page](https://github.com/dawangran/IsoPrep/releases/tag/v0.2.0rc3-perf.6) includes the ZIP checksum.
@@ -219,15 +223,21 @@ Key files:
 - `<sample>.bam.bai`
 - `<sample>.qc.tsv`
 
-The final BAM retains barcode metadata directly in each query name:
+Starting with perf.7, the BAM query name (QNAME) is the original FASTQ read ID
+up to the first whitespace. Each alignment, including supplementary and
+unmapped records, carries the following SAM auxiliary fields.
 
-```text
-read_id|||CB:Z:<corrected_barcode>|||UR:Z:<raw_umi>|||DB:Z:<sample_cell>
-```
+| Field | Meaning | Example |
+|---|---|---|
+| `CB:Z` | Cell barcode after barcode calling | `ACGTACGTAATGCATGCACC` |
+| `UR:Z` | Raw UMI | `AACCGGTTAC` |
+| `DB:Z` | Sample and cell label, present only with `--valid-list` | `demo_alpha` |
 
-IsoPrep aligns this FASTQ+ name with `minimap2` and writes BAM directly through
-`samtools sort`. PISA `sam2bam` is intentionally not used because it removes
-the `|||` suffix while converting the values to BAM optional tags.
+For example, `demo_1_1` remains the QNAME. Read the barcode with
+`read.get_tag("CB")` in pysam. IsoFlora accepts this BAM directly.
+Intermediate cDNA FASTQs still carry the `|||CB:Z:…|||UR:Z:…` suffix for
+minimap2. IsoPrep moves these fields into SAM tags before `samtools sort`
+in both layout and legacy modes, including runs with `--keep-intermediate`.
 
 ## Command-line interface
 

@@ -154,7 +154,7 @@ def pass1_r1_to_buckets(r1_path: str, buffer_mb: int, cb_blocks, umi_blocks, mod
         w.close()
     return total, kept
 
-# ---------- pass 2: write R2 buckets (id, name_wo_at, seq, qual) ----------
+# ---------- pass 2: write R2 buckets (id, seq, qual, name_wo_at) ----------
 def pass2_r2_to_buckets(r2_path: str, buffer_mb: int, n_shards: int, tmpdir: str) -> int:
     writers = []
     for i in range(n_shards):
@@ -165,7 +165,8 @@ def pass2_r2_to_buckets(r2_path: str, buffer_mb: int, n_shards: int, tmpdir: str
         rid = core_read_id(n)
         name_wo_at = n[1:] if n.startswith("@") else n
         b = bucket_index(rid, n_shards)
-        writers[b].write(f"{rid}\t{name_wo_at}\t{s}\t{q}\n")
+        # Keep the full header last since FASTQ comments can contain tabs.
+        writers[b].write(f"{rid}\t{s}\t{q}\t{name_wo_at}\n")
         total += 1
         if total % 1_000_000 == 0:
             log(f"R2 pass2 written ~{total}")
@@ -198,18 +199,21 @@ def join_one_bucket(i: int, tmpdir: str, out_part: str, valid_map, sample: str) 
     kept = 0
     with open(out_part, "wt", buffering=1024*1024) as out, open(r2_path, "rt", buffering=1024*1024) as fh:
         for ln in fh:
-            rid, name_wo_at, s2, q2 = ln.rstrip("\n").split("\t")
+            rid, s2, q2, name_wo_at = ln.rstrip("\n").split("\t", 3)
             x = r1_map.get(rid)
             if x is None:
                 continue
             cb, umi = x
+            # minimap2 reads only the first token as QNAME.
+            tokens = name_wo_at.split(None, 1)
+            name = f"@{tokens[0]}|||CB:Z:{cb}|||UR:Z:{umi}"
             if valid_map is not None:
                 cell = valid_map.get(cb)
                 if cell is None:
                     continue
-                name = f"@{name_wo_at}|||CB:Z:{cb}|||UR:Z:{umi}|||DB:Z:{sample}_{cell}"
-            else:
-                name = f"@{name_wo_at}|||CB:Z:{cb}|||UR:Z:{umi}"
+                name += f"|||DB:Z:{sample}_{cell}"
+            if len(tokens) == 2:
+                name += " " + tokens[1]
             out.write(name); out.write("\n")
             out.write(s2);   out.write("\n+\n")
             out.write(q2);   out.write("\n")

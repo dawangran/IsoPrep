@@ -78,10 +78,7 @@ def check_outputs(root):
     require(Path(str(bam) + ".bai").is_file(), "Missing BAM index")
     subprocess.run(["samtools", "quickcheck", "-v", str(bam)], check=True)
 
-    expected = {
-        f"{name}|||CB:Z:{CB1}{CB2}|||UR:Z:{umi}|||DB:Z:{SAMPLE}_cell1"
-        for name, umi, _ in RECORDS
-    }
+    expected = {name: umi for name, umi, _ in RECORDS}
     with pysam.AlignmentFile(str(bam), "rb") as alignments:
         require(alignments.has_index(), "Final BAM index cannot be read")
         primary = [
@@ -91,7 +88,12 @@ def check_outputs(root):
         ]
         require(len(primary) == 4, f"Expected 4 primary mappings, got {len(primary)}")
         observed = {read.query_name for read in primary}
-        require(observed == expected, f"Incorrect CB/UR/DB QNAMEs: {observed!r}")
+        require(observed == set(expected), f"Incorrect read IDs: {observed!r}")
+        for read in primary:
+            for tag, value in (("CB", CB1 + CB2), ("UR", expected[read.query_name]),
+                               ("DB", f"{SAMPLE}_cell1")):
+                require(read.get_tag(tag, with_value_type=True) == (value, "Z"),
+                        f"Incorrect {tag} tag on {read.query_name}")
         require(
             all(read.query_alignment_length >= 500 for read in primary),
             "One or more reads did not align the synthetic cDNA",
@@ -142,7 +144,7 @@ def main():
     ]
     subprocess.run(command, cwd=root, check=True)
     check_outputs(root)
-    print("PASS: 4 reads, 2 FASTQs, CB correction, QNAME tags, BAM/index and QC", flush=True)
+    print("PASS: 4 reads, 2 FASTQs, CB correction, clean QNAMEs, BAM tags/index and QC", flush=True)
     if not args.keep:
         shutil.rmtree(root)
 

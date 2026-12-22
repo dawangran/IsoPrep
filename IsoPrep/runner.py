@@ -180,7 +180,7 @@ def process_one_fastq(
             retain.unlink()
         return merged_fq
 
-    logger.info(f"[{sample}/{fq.name}] 5) minimap2 + samtools (preserve tagged QNAME)")
+    logger.info(f"[{sample}/{fq.name}] 5) align and write CB/UR and optional DB as BAM tags")
     aligned_bam = stages.align_reads(merged_fq, ref_fasta, tmpdir, tools, threads)
 
     # link per-FASTQ BAM into final_dir
@@ -419,7 +419,7 @@ def main():
         stages.align_reads(parts, mapper_ref, sample_dir, tools, mapping_threads, output=final_dedup_sorted)
     else:
         merged_bam = final_dir / f"{args.sample}.merged.bam"
-        run_cmd(f"{tools.samtools} merge -f -@ {args.threads} -l 1 -o {merged_bam} "
+        run_cmd(f"{tools.samtools} merge -f -@ {args.threads} -l 1 {merged_bam} "
                 + " ".join(map(str, parts)))
         run_cmd(f"{tools.samtools} sort -@ {args.threads} -o {final_dedup_sorted} {merged_bam}")
     run_cmd(f"{tools.samtools} index -@ {max(1, mapping_threads//2)} {final_dedup_sorted}")
